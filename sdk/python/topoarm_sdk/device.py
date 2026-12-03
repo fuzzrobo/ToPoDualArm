@@ -73,6 +73,11 @@ class Device(PositionSession):
     def _command(self, q):
         return dict(zip(q, self.device.command(list(q.values())), strict=True))
 
+    @property
+    def floor_result(self):
+        if self.device is not None and self.cfg.options.floor_enabled:
+            return self.device.floor_result()
+
     def _close(self):
         if self.device is not None:
             self.device.close()

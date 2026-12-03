@@ -2,5 +2,6 @@
 /outputs/
 /*-local.yaml
 /config/*-local.yaml
+/config/demo-u2d2.yaml
 /scratch/
 /tests/

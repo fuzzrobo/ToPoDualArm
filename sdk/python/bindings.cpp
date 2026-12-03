@@ -55,6 +55,7 @@ class OfflineLimiter {
         initialized_ = prepared_ = false;
         limiter_.clear();
     }
+    const FloorGuard::Result &floor_result() const { return limiter_.floor_result(); }
 };
 
 // 低レベルの無検証writeをPythonへ公開しない。
@@ -216,6 +217,7 @@ PYBIND11_MODULE(_native, m) {
         .def(py::init<const HardwareConfig &>())
         .def("prepare", &OfflineLimiter::prepare)
         .def("commit", &OfflineLimiter::commit)
+        .def("floor_result", &OfflineLimiter::floor_result, py::return_value_policy::copy)
         .def("reset", &OfflineLimiter::reset);
     py::class_<Driver>(m, "Driver")
         .def(py::init<const std::string &, int, int, const std::vector<JointConfig> &, SessionOptions>())

@@ -908,6 +908,12 @@
         <mesh filename="meshes/L_finger_left_02.stl" />
       </geometry>
     </collision>
+    <collision name="L_finger_left_pad">
+      <origin xyz="0.0173 -0.0030294981 -0.0824120858" rpy="-3.0445526481 0 0" />
+      <geometry>
+        <box size="0.020 0.004 0.045" />
+      </geometry>
+    </collision>
   </link>
   <joint name="L_gripper_joint" type="revolute">
     <parent link="L_gripper_base" />
@@ -941,6 +947,12 @@
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
         <mesh filename="meshes/L_finger_right_01.stl" />
+      </geometry>
+    </collision>
+    <collision name="L_finger_right_pad">
+      <origin xyz="0.0173 0.0030294981 -0.0824120858" rpy="-0.0970400058 0 0" />
+      <geometry>
+        <box size="0.020 0.004 0.045" />
       </geometry>
     </collision>
   </link>
@@ -1557,6 +1569,12 @@
         <mesh filename="meshes/R_finger_left_01.stl" />
       </geometry>
     </collision>
+    <collision name="R_finger_left_pad">
+      <origin xyz="0.0173 -0.0030294981 -0.0824120858" rpy="-3.0445526481 0 0" />
+      <geometry>
+        <box size="0.020 0.004 0.045" />
+      </geometry>
+    </collision>
   </link>
   <joint name="R_gripper_joint" type="revolute">
     <parent link="R_gripper_base" />
@@ -1603,6 +1621,12 @@
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
         <mesh filename="meshes/R_finger_right_02.stl" />
+      </geometry>
+    </collision>
+    <collision name="R_finger_right_pad">
+      <origin xyz="0.0173 0.0030294981 -0.0824120858" rpy="-0.0970400058 0 0" />
+      <geometry>
+        <box size="0.020 0.004 0.045" />
       </geometry>
     </collision>
   </link>

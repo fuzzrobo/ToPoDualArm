@@ -138,6 +138,26 @@ V-Sidoを通常モードにし、`demo.yaml` の `infer.backend` を `vsido` に
 uv run demo infer
 ```
 
+## MuJoCoで収録・学習・推論
+
+`demo/` で、`demo.yaml` の `record.root` と `train.output` をMuJoCo用の未使用の保存先に設定します。QuestのIPは `config/quest.yaml` の `quest.quest_host` に指定します。
+
+```sh
+uv run demo record config/quest.yaml --backend mujoco
+uv run demo train
+uv run demo infer --backend mujoco
+```
+
+収録は20 Hzです。Aで開始・採用、Bで棄却します。Quest、Glove、U2D2リーダーを入力に使えます。V-Sido収録は実機用です。
+
+MuJoCoでは、Aを押すと起動時の姿勢から収録を始めます。QuestではAを押す前からGripを握っていても、そのまま操作できます。
+
+もう一度Aを押すと収録を保存し、Bを押すと棄却します。どちらもロボットを初期姿勢に戻して、右側の箱の位置と向きをランダムに置き直します。机の左側の緑色が目標位置です。配置は実機の箱詰め収録で把持・解放したときの手先座標を参考にしています。
+
+実機とMuJoCoは、同じURDFの指先パッドと [床設定](../config/floor.yaml) を使ってSDKで指令を補正します。床に近いときはパッドが下がらない横・上方向の移動を試します。
+
+`cameras` のキーで描画する視点を選びます。左右手首は取付校正を使ったピンホール近似で、320×240で収録します。前方カメラにはパンチルト付きの機体YAMLが必要です。推論する重みは機体の16／18軸と視点を合わせます。`--backend` を省略すると実機で起動します。
+
 ## SDK
 
 Pythonバインディングはデモの `uv sync` でビルドされます。フォロワーは `role="follower"`、リーダーは `role="leader"` で開きます。以下は校正済みの機体を使う例です。

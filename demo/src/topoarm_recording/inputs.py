@@ -56,12 +56,17 @@ class QuestReader:
     def __init__(self, step, receive, names):
         self.step, self.receive, self.names = step, receive, names
         self.tracking = {}
+        self.waiting_for_grip = False
 
     def __call__(self, index, state, *, world_requested=False):
         observed = {name + ".pos": state[name] for name in self.names}
         raw = self.receive()
         self.tracking = {s: bool(raw.get(f"{s}.tracked", True)) for s in SIDES}
         self.tracking["received"] = raw["received"]
+        if self.waiting_for_grip:
+            self.waiting_for_grip = any(raw.get(f"{side}.clutch", False) for side in SIDES)
+            if self.waiting_for_grip:
+                return self.step.last.copy()
         action = self.step.compute(raw, observed, world_requested=world_requested)
         return {name: action[name + ".pos"] for name in self.names}
 
@@ -73,6 +78,10 @@ class QuestReader:
         self.step.head_anchor = None
         for side in SIDES:
             self.step.active[side] = False
+
+    def reset_pose(self, applied, *, wait_for_grip):
+        self.pause(applied)
+        self.waiting_for_grip = wait_for_grip
 
 
 def inputs(mode, cfg, cleanup, pose, names, hardware, leader_config, *,

@@ -7,6 +7,7 @@ dependencies = [
     "lerobot[dataset,training]==0.6.1",
     "pyserial>=3.5,<4",
     "scipy",
+    "mujoco==3.8.1",
     "PyYAML>=6,<7",
     "pyobjc-framework-AVFoundation; sys_platform == 'darwin'",
     "pyobjc-framework-CoreMedia; sys_platform == 'darwin'",

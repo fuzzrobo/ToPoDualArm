@@ -50,14 +50,15 @@ def training_output(config, folder):
     return folder / settings(config, "train").get("output", DEFAULT_OUTPUT)
 
 
-def inference_config(path):
+def inference_config(path, *, target="hardware"):
     config, folder = read_config(path)
     options = settings(config, "infer")
     if "infer" in config and "checkpoint" not in options and "models" not in options:
         checkpoint = training_output(config, folder) / "checkpoints/last/pretrained_model"
         options["checkpoint"] = checkpoint
-        if "initial_pose_rad" not in options:
-            options.setdefault("initial_pose_file", checkpoint / "initial_pose.json")
+        pose_file = checkpoint / "initial_pose.json"
+        if "initial_pose_rad" not in options and pose_file.is_file():
+            options.setdefault("initial_pose_file", pose_file)
     # 推論プリセットに機体・カメラの指定がなければ demo.yaml を使う。
     if not {"robot", "cameras"} <= options.keys():
         defaults, default_folder = read_config(DEFAULT_CONFIG)
@@ -69,7 +70,7 @@ def inference_config(path):
     backend = options.setdefault("backend", "u2d2")
     if backend not in ("u2d2", "vsido"):
         raise ValueError("推論のbackendにはu2d2またはvsidoを指定してください")
-    if backend == "vsido":
+    if backend == "vsido" and target == "hardware":
         options["robot"].pop("port", None)
         for field in ("peer_address", "bind_address"):
             value = options.get(f"vsido_{field}", "")

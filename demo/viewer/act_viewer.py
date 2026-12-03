@@ -1,7 +1,7 @@
-"""実機ビューアでACT、Diffusion Policy、SmolVLAを実行する。"""
+"""実機・MuJoCoビューアでACT、Diffusion Policy、SmolVLAを実行する。"""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import math
 from queue import Empty, SimpleQueue
@@ -70,7 +70,7 @@ class InitialPoseMove:
         return self.target, "moving"
 
 
-def configured_initial_pose(cfg, robot, *, folder=None):
+def configured_initial_pose(cfg, robot, *, folder=None, clip_measured=False):
     pose = cfg.get("initial_pose_rad")
     if "initial_pose_file" in cfg:
         if pose is not None:
@@ -87,13 +87,22 @@ def configured_initial_pose(cfg, robot, *, folder=None):
         raise ValueError("initial_pose_radには全関節の角度をradで指定してください")
     pose = {n: float(pose[n]) for n in robot.joints}
     for joint in robot.cfg.joints:
-        if not joint.min <= pose[joint.name] <= joint.max:
+        angle = pose[joint.name]
+        if joint.min <= angle <= joint.max:
+            continue
+        if clip_measured and "initial_pose_file" in cfg and math.isfinite(angle):
+            # MuJoCoの実測は関節のソフト制限をわずかに越え得る。目標に使うときに制限する。
+            pose[joint.name] = min(joint.max, max(joint.min, angle))
+        else:
             raise ValueError(f"初期姿勢が関節可動域外です: {joint.name}")
     return pose
 
 
 class BoxpackPolicy:
     def __init__(self, path, device, joints, backbone=None):
+        if not path.is_dir():
+            raise FileNotFoundError(f"学習済みチェックポイントがありません: {path}。"
+                                    "学習を実行するか、infer.checkpointまたはinfer.modelsで既存の重みを指定してください。")
         schema = json.loads((path/"topoarm_schema.json").read_text())
         self.hz = int(schema["fps"])
         self.state_names = schema["features"]["observation.state"]["names"]
@@ -115,7 +124,7 @@ class BoxpackPolicy:
         expected = {"observation.state": [len(joints)]}
         expected.update({"observation.images."+s: [3,240,320] for s in self.views})
         if {k:list(v.shape) for k,v in cfg.input_features.items()} != expected:
-            raise ValueError("推論には各視点の320×240画像と実機関節状態が必要です")
+            raise ValueError("推論には各視点の320×240画像と関節状態が必要です")
         cfg.device = device
         preprocessor_overrides = {"device_processor": {"device": device}}
         if self.kind == "smolvla":
@@ -152,9 +161,15 @@ class BoxpackPolicy:
         return chunk[0], (time.monotonic()-started)*1000
 
 
-def run_inference(config_path):
-    cfg, folder = inference_config(config_path)
-    if cfg["backend"] == "vsido":
+def run_inference(config_path, *, backend="hardware"):
+    simulated = backend == "mujoco"
+    cfg, folder = inference_config(config_path, target=backend)
+    if simulated:
+        from topoarm_recording.mujoco_backend import MujocoBackend
+
+        robot = MujocoBackend(cfg["robot"]["path"])
+        connection_name = "MuJoCo"
+    elif cfg["backend"] == "vsido":
         robot = VsidoDevice(**cfg["robot"])
         connection_name = "V-Sido"
     else:
@@ -172,7 +187,7 @@ def run_inference(config_path):
     profiles = choices or {None: cfg}
     models, initial_poses, tasks = [], [], []
     for name, profile in profiles.items():
-        initial_pose = configured_initial_pose(profile, robot, folder=folder)
+        initial_pose = configured_initial_pose(profile, robot, folder=folder, clip_measured=simulated)
         checkpoint = (folder / profile["checkpoint"]).resolve()
         backbone = (folder / profile["backbone"]).resolve() if profile.get("backbone") else None
         policy = BoxpackPolicy(checkpoint, cfg["device"], robot.joints, backbone)
@@ -191,6 +206,9 @@ def run_inference(config_path):
     if missing := set(model.views) - configured_cameras.keys():
         raise ValueError(f"モデルが必要とするカメラがありません: {', '.join(sorted(missing))}")
     devices = {side: configured_cameras[side] for side in CAMERA_TITLES if side in model.views}
+    if simulated:
+        robot.camera_views(devices)
+        robot.physics_hz = model.hz
     rate = float(cfg["replan_hz"])
     if not math.isfinite(rate) or not 0 < rate <= model.hz or rate*model.chunk_size < model.hz:
         raise ValueError("再推論の周期は指令周期以上、チャンク長以下にしてください")
@@ -201,7 +219,13 @@ def run_inference(config_path):
     if is_act:
         print(f"ACTチャンク平滑化 {'ON' if ensemble else 'OFF'}", flush=True)
 
-    title = "ACT推論" if choices else f"実機・{model.label}推論 | {model_label}"
+    target_label = "MuJoCo" if simulated else "実機"
+    image_source = "MuJoCoの描画画像" if simulated else "実画像"
+    title = f"{target_label}・{model.label}推論"
+    if choices and not simulated:
+        title = "ACT推論"
+    elif not choices:
+        title += f" | {model_label}"
     view = CameraWindow(title, devices)
     controls = SimpleQueue()
     quit_event = threading.Event()
@@ -241,6 +265,7 @@ def run_inference(config_path):
         infer_ms = None
         last_stamps, resized = {}, {}
         reported_cameras = False
+        reported_sim_command = False
         hold_after_gap = camera_hold = False
         move = None
         notice = ""
@@ -264,7 +289,10 @@ def run_inference(config_path):
             try:
                 deadline = time.monotonic()
                 while not quit_event.is_set():
-                    streams.reconnect_stale()
+                    if simulated:
+                        robot.update()
+                    else:
+                        streams.reconnect_stale()
                     try:
                         state = robot.read().position
                     except RuntimeError as exc:
@@ -295,7 +323,8 @@ def run_inference(config_path):
                     fresh = not missing
                     if not reported_cameras and len(display_images) == len(devices):
                         camera_names = "・".join(view.titles.values())
-                        print(f"{camera_names}の実画像、全関節の実測を受信", flush=True)
+                        image_label = "描画画像、全関節の状態を取得" if simulated else "実画像、全関節の実測を受信"
+                        print(f"{camera_names}の{image_label}", flush=True)
                         reported_cameras = True
                     requested = active
                     stop_requested = False
@@ -389,11 +418,11 @@ def run_inference(config_path):
                         if not warmed:
                             result, infer_ms = prediction.result()
                             if choices:
-                                print(f"実画像のACT推論成功 {names[warmup_index]} {result.shape}", flush=True)
+                                print(f"{image_source}のACT推論成功 {names[warmup_index]} {result.shape}", flush=True)
                             warmup_index += 1
                             warmed = warmup_index == len(models)
                             if warmed:
-                                print(f"実画像の{model.label}推論成功 {result.shape}・開始待ち", flush=True)
+                                print(f"{image_source}の{model.label}推論成功 {result.shape}・開始待ち", flush=True)
                             else:
                                 next_infer = 0.
                         elif issued_generation == generation:
@@ -455,13 +484,16 @@ def run_inference(config_path):
                                     weight = phase*phase * (3. - 2.*phase)
                                     by_name = {n: origin[n] + weight*(by_name[n] - origin[n]) for n in robot.joints}
                             last_command = robot.command({n:by_name[n] for n in robot.joints})
+                            if simulated and not reported_sim_command:
+                                print(f"MuJoCoに{model.label}の{len(last_command)}軸指令を適用", flush=True)
+                                reported_sim_command = True
                     if missing:
                         camera_names = "・".join(view.titles[s] for s in missing)
-                        msg = f"{camera_names}の映像再接続中・" + ("姿勢保持" if active else "実機指令OFF")
+                        msg = f"{camera_names}の映像再接続中・" + ("姿勢保持" if active else f"{target_label}指令OFF")
                     elif move is not None:
                         msg = f"{notice}中" if notice else "基準姿勢へ移動中"
                     elif active:
-                        msg = "推論中・実機指令ON" if chunks else notice or "推論計算中・姿勢保持"
+                        msg = f"推論中・{target_label}指令ON" if chunks else notice or "推論計算中・姿勢保持"
                         if choices:
                             msg += f"　{names[index]}"
                             if selected != index:
@@ -469,7 +501,7 @@ def run_inference(config_path):
                             elif blend is not None:
                                 msg += "　切り替え中"
                     else:
-                        msg = notice or ("停止・姿勢保持" if enabled else "プレビュー推論中・実機指令OFF")
+                        msg = notice or ("停止・姿勢保持" if enabled else f"プレビュー推論中・{target_label}指令OFF")
                     if infer_ms is not None:
                         msg += f"　{cfg['device']} {infer_ms:.1f} ms"
                     status = (msg, fresh and warmed and not active)
@@ -490,7 +522,7 @@ def run_inference(config_path):
             status = (f"停止　{exc}",False)
             traceback.print_exc()
 
-    with CameraStreams(devices) as streams:
+    with (nullcontext(robot) if simulated else CameraStreams(devices)) as streams:
         thread = threading.Thread(target=worker,args=(streams,),name="act-control")
         thread.start()
         ready_reported = False
@@ -499,7 +531,8 @@ def run_inference(config_path):
             if connected.is_set():
                 view.display(display_images)
             else:
-                streams.reconnect_stale()
+                if not simulated:
+                    streams.reconnect_stale()
                 frames = streams.preview()
                 view.display({side: cv2.resize(frame, (320, 240), interpolation=cv2.INTER_AREA)
                               for side, frame in frames.items()})

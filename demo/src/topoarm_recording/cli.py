@@ -33,6 +33,9 @@ def main():
     record.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="共通のデモ設定YAML")
     infer = commands.add_parser("infer", help="推論GUIを開く")
     infer.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="デモ設定YAML")
+    for gui in (record, infer):
+        gui.add_argument("--backend", choices=("hardware", "mujoco"), default="hardware",
+                         help="動かす対象（既定は実機）")
     learning = commands.add_parser("train", aliases=["act-train"], help="ローカルのLeRobotデータからACTを学習する")
     learning.add_argument("dataset", nargs="?", type=Path, help="収録データのディレクトリ")
     learning.add_argument("output", nargs="?", type=Path, help="学習結果の保存先")
@@ -43,7 +46,7 @@ def main():
     if args.command in ("record", "infer"):
         viewer = ROOT / "viewer/record_quest.py"
         flag = "--record" if args.command == "record" else "--inference"
-        command = [sys.executable, str(viewer), flag, str(args.config)]
+        command = [sys.executable, str(viewer), flag, str(args.config), "--backend", args.backend]
         if args.command == "record":
             command += ["--input-config", str(args.input_config)]
         return os.execv(sys.executable, command)

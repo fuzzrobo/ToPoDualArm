@@ -31,24 +31,34 @@ INPUT_KEYS = {"vsido": "vsido", "quest": "quest", "glove": "glove", "u2d2": "lea
 
 
 def run(config, destination, hardware, cameras, read_profile=None, *, position_first=True,
-        ik_hz=POSITION_FIRST_HZ, task_name=None, input_mode="quest", leader=None, vsido=None):
-    ik_period = 1 / ik_hz
+        ik_hz=POSITION_FIRST_HZ, task_name=None, input_mode="quest", leader=None, vsido=None,
+        backend="hardware"):
+    simulated = backend == "mujoco"
     devices = camera_devices(cameras, Path.cwd())
     camera_sides = tuple(side for side in CAMERA_TITLES if side in devices)
     connection = hardware if isinstance(hardware, dict) else {"path": hardware}
-    robot = Device(**connection, role="follower", read_profile=read_profile)
+    if simulated:
+        from topoarm_recording.mujoco_backend import MujocoBackend, RECORD_HZ
+
+        robot = MujocoBackend(connection["path"])
+        robot.camera_views(camera_sides)
+        fps = ik_hz = RECORD_HZ
+    else:
+        robot = Device(**connection, role="follower", read_profile=read_profile)
+        fps = 100
+    ik_period = 1 / ik_hz
+    target_label = "MuJoCo" if simulated else "実機"
     input_label = INPUT_LABELS[input_mode]
     is_quest = input_mode == "quest"
     is_vsido = input_mode == "vsido"
     is_glove = input_mode == "glove"
     teleop_config = direct_quest_pose = None
-    view = CameraWindow(f"実機・LeRobot収録 | {input_label}", camera_sides)
+    view = CameraWindow(f"{target_label}・LeRobot収録 | {input_label}", camera_sides)
     window, controls, status = view.root, view.controls, view.status
     panels, titles = view.panels, view.titles
     default_task = "Pack the black box into the box"
     task = tk.StringVar(value=task_name or default_task)
     ttk.Entry(controls,textvariable=task,width=44).pack(side="left")
-    fps = 100
     events = SimpleQueue()
     world_check = tk.BooleanVar(master=window, value=False)
     # Tkはメインスレッド専用。
@@ -67,16 +77,17 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
         import cv2
         from topoarm_recording.mac_cameras import CameraStreams
         if is_quest:
-            print("実機IK: " + (f"位置優先・{ik_hz} Hz設定" if position_first else "位置・姿勢"), flush=True)
-        streams = cleanup.enter_context(CameraStreams(devices))
+            print(f"{target_label} IK: " + (f"位置優先・{ik_hz} Hz設定" if position_first else "位置・姿勢"), flush=True)
+        streams = robot if simulated else cleanup.enter_context(CameraStreams(devices))
         follower = cleanup.enter_context(ExitStack())
         window.update_idletasks()
         episodes = None
         if is_vsido:
             destination.mkdir(parents=True)
         else:
-            episodes = Episodes(destination, robot.joints, fps=fps, hardware_timing=True,
-                                bam=robot.cfg.options.read_profile == "bam", camera_sides=camera_sides)
+            episodes = Episodes(destination, robot.joints, fps=fps, hardware_timing=not simulated,
+                                bam=not simulated and robot.cfg.options.read_profile == "bam",
+                                camera_sides=camera_sides)
             cleanup.callback(episodes.close)
         udp = cleanup.enter_context(ExitStack())
         receiver = None
@@ -86,7 +97,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
         def connect_input():
             if input_mode == "leader":
                 return inputs("leader", None, conn, None, list(robot.joints), robot.hardware, leader,
-                              follower_port=robot.cfg.port)
+                              follower_port=None if simulated else robot.cfg.port)
             if is_glove:
                 return inputs("glove", teleop_config, conn, held, list(robot.joints), robot.hardware, None)
             return inputs("meta", teleop_config, conn, None, list(robot.joints), robot.hardware, None,
@@ -97,7 +108,8 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
         retry = start = 0.
         next_ik = 0.
         held = {}
-        for key,title in (("A","A 開始／採用"),("B","B 棄却")):
+        discard_title = "B 棄却／箱を再配置" if simulated else "B 棄却"
+        for key,title in (("A","A 開始／採用"),("B",discard_title)):
             ttk.Button(controls,text=title,command=lambda k=key: events.put(k)).pack(side="left")
         if is_quest:
             ttk.Checkbutton(controls, text="ワールド座標", variable=world_check,
@@ -105,6 +117,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
         world_requested = False
 
         camera_paused = False
+        floor_limited = (False, False)
         connected = False
         next_probe = 0.
         read_gap_since = None
@@ -115,7 +128,9 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
         timing.write("command_time,camera_gui_ms,prepare_ms,read_ms,quest_ms,write_ms,input_ok,"
                      "left_active,right_active,left_delta_rad,right_delta_rad,recording,left_ik_hold,right_ik_hold,"
                      "quest_updated,left_position_error_mm,left_rotation_error_deg,right_position_error_mm,"
-                     "right_rotation_error_deg,left_ik_stalled,right_ik_stalled,pose_frame,input_mode\n")
+                     "right_rotation_error_deg,left_ik_stalled,right_ik_stalled,pose_frame,input_mode,"
+                     "left_floor_limited,right_floor_limited,left_pad_requested_mm,right_pad_requested_mm,"
+                     "left_pad_applied_mm,right_pad_applied_mm\n")
         pose_log = csv.writer(cleanup.enter_context((destination / "ik-pose.csv").open("w", buffering=1, newline="")))
         pose_log.writerow(("quest_time_s", "state_time_s", "command_time_s", "side",
                            "target_x_m", "target_y_m", "target_z_m", "actual_x_m", "actual_y_m", "actual_z_m"))
@@ -125,7 +140,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
         resized = {}
 
         def handle_buttons():
-            nonlocal start, last_result, world_requested
+            nonlocal start, last_result, world_requested, held, previous_action
             while not events.empty():
                 key = events.get()
                 if isinstance(key, bool):
@@ -137,7 +152,9 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                 frames = episodes.frames
                 if not idle and key == "A" and frames:
                     set_status(f"{frames}フレームを保存中")
-                if episodes.button(key,task_text):
+                finished = episodes.button(key,task_text)
+                began = idle and episodes.task is not None
+                if finished:
                     if is_vsido:
                         if key == "A":
                             journal = episodes.root / "udp-packets.jsonl"
@@ -154,11 +171,28 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                                    if key == "A" else f"棄却 {frames} フレーム")
                     print(f"収録{key}: {last_result} ({episodes.root})", flush=True)
                     set_status(last_result)
-                    # 保存中に届いた次の操作は、新しいカメラ時刻で処理する。
-                    return True
-                elif idle and episodes.task:
+                if began:
                     start = time.monotonic()
                     print("収録A: 開始", flush=True)
+                if simulated and (key == "B" or finished or began):
+                    held = robot.reset_pose()
+                    previous_action = held.copy()
+                    print("MuJoCo 初期姿勢へ復帰", flush=True)
+                    if is_quest and read is not None:
+                        read.reset_pose(held, wait_for_grip=not began)
+                    if key == "B" or finished:
+                        try:
+                            x, y, yaw = robot.reset_box()
+                            placement = "箱を再配置"
+                            print(f"MuJoCo {placement}: x={x:.3f} m, y={y:.3f} m, yaw={yaw:.1f}°", flush=True)
+                        except RuntimeError as exc:
+                            placement = str(exc)
+                        last_result = f"{last_result}・{placement}" if finished else placement
+                    set_status(f"{last_result}・初期姿勢へ復帰" if not began else "初期姿勢から収録開始")
+                    return True
+                if finished:
+                    # 保存中に届いた次の操作は、新しいカメラ時刻で処理する。
+                    return True
             return False
 
         def record_vsido(now, stamps, valid):
@@ -196,12 +230,16 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
             return 1 / receiver.fps
 
         def tick():
+            nonlocal floor_limited
             nonlocal camera_paused, read, receiver, retry, held, connected, next_probe, last_report
             nonlocal previous_action, cached_stamps, resized, next_ik
             nonlocal read_gap_since, teleop_config, direct_quest_pose
             now = time.monotonic()
             try:
-                streams.reconnect_stale()
+                if simulated:
+                    robot.update()
+                else:
+                    streams.reconnect_stale()
                 raw, stamps, valid = streams.latest_per_camera()
                 fresh = all(valid.values())
                 for side, frame in raw.items():
@@ -212,7 +250,8 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                     if not is_valid:
                         sync_misses[side] = sync_misses.get(side, 0) + 1
                 if now-last_report > 5:
-                    print("実カメラHz",streams.frame_rates(),flush=True)
+                    print(f"{target_label} カメラHz" if simulated else "実カメラHz",
+                          streams.frame_rates(),flush=True)
                     if sync_misses:
                         print("カメラ同期条件外の制御周期数", sync_misses, flush=True)
                         sync_misses.clear()
@@ -246,7 +285,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                     teleop_config = calibration
                 if not connected:
                     if not fresh:
-                        set_status("実カメラ同期待ち")
+                        set_status(f"{target_label} カメラ同期待ち" if simulated else "実カメラ同期待ち")
                     elif teleop_config is not None and not teleop_config.hardware_verified:
                         set_status(f"実カメラ表示中・{input_label}の実機校正が未確認")
                     elif now >= next_probe:
@@ -299,8 +338,8 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                     print("関節角の再受信・現在位置から再開", flush=True)
                 quest_updated = False
                 input_updated = False
-                if not recovered and read and read_start >= next_ik and not camera_paused:
-                    if is_quest and position_first:
+                if not recovered and read and (simulated or read_start >= next_ik) and not camera_paused:
+                    if is_quest and position_first and not simulated:
                         if not next_ik:
                             next_ik = read_start
                         # バス周期の揺れで位相をずらさず、間に合わなかった周期はスキップする。
@@ -338,9 +377,17 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                 right_error = errors.get("right", ("", ""))
                 stalled = [int(read.step.stalls[side] > 0) if side in errors else "" for side in ("left", "right")]
                 pose_frame = ("world" if quest.step.world_mode else "head_relative") if quest else ""
+                floor = robot.floor_result
+                if floor is not None:
+                    floor_limited = tuple(f < 1. - 1e-7 for f in reversed(floor.fraction))
+                    # 床面の高さを0 mmとする。SDKの並びは右・左、ログは左・右。
+                    pad_height = tuple(distance * 1000 for distance in (*reversed(floor.before), *reversed(floor.after)))
+                else:
+                    floor_limited, pad_height = (False, False), ("",) * 4
                 timing.write(",".join(map(str,[sent,*intervals,int(read is not None),*active,*deltas,
                                               int(episodes.task is not None),*holds,int(quest_updated),
-                                              *left_error,*right_error,*stalled,pose_frame,input_mode]))+"\n")
+                                              *left_error,*right_error,*stalled,pose_frame,input_mode,
+                                              *map(int, floor_limited),*pad_height]))+"\n")
                 if errors:
                     for side, positions in read.step.ik_positions.items():
                         pose_log.writerow((read.tracking["received"], read_done, sent, side, *positions))
@@ -352,7 +399,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                 if now-last_report < .001 and quest:
                     print("Quest入力・SDK指令受理",flush=True)
                 host_times = (read_done, sent, *(cached_stamps[s] for s in camera_sides))
-                if is_quest or input_updated:
+                if (is_quest or input_updated) and (not simulated or (fresh and input_updated)):
                     episodes.frame(resized,state,applied,robot.last_states,host_times,[valid[s] for s in camera_sides])
                 mode = f"収録中 {max(0., now-start):.1f}秒" if episodes.task else (last_result or "待機中")
                 count = "" if last_result and not episodes.task else f"　採用 {episodes.accepted} 件"
@@ -388,7 +435,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
             return 1 / fps
 
         stop = threading.Event()
-        def control_loop():
+        def run_ticks():
             deadline = time.monotonic()
             while not stop.is_set():
                 period = tick()
@@ -400,6 +447,24 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                     deadline = now
                 stop.wait(max(0., deadline - now))
 
+        def control_loop():
+            nonlocal held, connected
+            if not simulated:
+                run_ticks()
+                return
+            try:
+                # 描画コンテキストの生成・利用・破棄は同じスレッドで行う。
+                with robot:
+                    robot.enable()
+                    held = robot.read().position
+                    connected = True
+                    print(f"MuJoCo {len(robot.joints)}軸 起動", flush=True)
+                    run_ticks()
+            except (ValueError, RuntimeError, OSError) as exc:
+                connected = False
+                set_status(f"MuJoCoの起動に失敗: {exc}")
+                print(f"MuJoCoの起動に失敗: {exc}", flush=True)
+
         displayed_stamps = {}
 
         def update_headers(now):
@@ -409,6 +474,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
             tracking = reader.tracking if reader is not None else {}
             live = (is_quest and teleop_config is not None
                     and 0 <= now - tracking.get("received", -1e9) <= teleop_config.input_timeout_s)
+            limited = dict(zip(("left", "right"), floor_limited, strict=True)) if connected else {}
             for side, title in titles.items():
                 box = panels[side].master
                 rate = rates.get(side)
@@ -419,6 +485,8 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                     label += "　Quest LOST"
                 elif is_quest and reader is not None and side != "front" and reader.step.ik_hold[side]:
                     label += "　IK保持"
+                if limited.get(side):
+                    label += "　床制限"
                 if box.cget("text") != label:
                     box.configure(text=label)
 
@@ -444,7 +512,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                 input_online = reader is not None
             follower_status = "接続" if follower_online else "未接続"
             input_status = "接続" if input_online else "未接続"
-            labels = [f"Follower: {follower_status}", f"{input_label}: {input_status}"]
+            labels = [f"{'MuJoCo' if simulated else 'Follower'}: {follower_status}", f"{input_label}: {input_status}"]
             if latest_status:
                 labels.append(latest_status)
             if is_quest:
@@ -454,6 +522,8 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
                     target = "ワールド座標" if world_check.get() else "ヘッド相対"
                     label += f" → {target}（両Grip解放待ち）"
                 labels.append(label)
+                if isinstance(reader, QuestReader) and reader.waiting_for_grip:
+                    labels.append("両Grip解放待ち")
             status.set("　".join(labels))
             update_headers(now)
             refresh_deadline = max(refresh_deadline + 1 / DISPLAY_FPS, time.monotonic())
@@ -469,7 +539,7 @@ def run(config, destination, hardware, cameras, read_profile=None, *, position_f
             worker.join()
 
 
-def recording_config(path, input_config=None):
+def recording_config(path, input_config=None, *, backend="hardware"):
     config, folder = read_config(path)
     cfg = settings(config, "record")
     profile, input_folder = read_config(input_config) if input_config is not None else ({}, folder)
@@ -492,6 +562,8 @@ def recording_config(path, input_config=None):
     if not isinstance(selected, str) or selected not in INPUT_KEYS:
         raise ValueError("inputにはquest・vsido・glove・u2d2を指定してください")
     mode = INPUT_KEYS[selected]
+    if backend == "mujoco" and mode == "vsido":
+        raise ValueError("V-Sido収録には --backend hardware を指定してください")
     root_folder = input_folder if "root" in profile else folder
     root = (root_folder / cfg["root"]).resolve()
     if root.exists():
@@ -511,7 +583,8 @@ def recording_config(path, input_config=None):
             raise ValueError(f"{key}の設定ファイルがありません: {file}")
     return dict(config=source if mode in ("quest", "glove") else None, destination=root, hardware=hardware,
                 cameras=camera_devices(cfg["cameras"], folder), task_name=cfg["task"].strip(),
-                input_mode=mode, leader=leader, vsido=source if mode == "vsido" else None)
+                input_mode=mode, leader=leader, vsido=source if mode == "vsido" else None,
+                backend=backend)
 
 
 if __name__ == "__main__":
@@ -529,6 +602,7 @@ if __name__ == "__main__":
     modes.add_argument("--record", type=Path, help="収録用YAML")
     modes.add_argument("--inference", type=Path, help="ACTまたはDiffusion Policyの推論用YAML")
     parser.add_argument("--input-config", type=Path, help="収録入力の設定YAML")
+    parser.add_argument("--backend", choices=("hardware", "mujoco"), default="hardware")
     args = parser.parse_args()
     if args.input_config and not args.record:
         parser.error("--input-configには--recordが必要です")
@@ -537,13 +611,16 @@ if __name__ == "__main__":
             parser.error("--recordまたは--inferenceでは設定をYAMLにまとめて指定してください")
         if args.record:
             try:
-                recording = recording_config(args.record, args.input_config)
+                recording = recording_config(args.record, args.input_config, backend=args.backend)
             except (ValueError, OSError, yaml.YAMLError) as exc:
                 parser.error(str(exc))
             run(**recording)
         else:
             from act_viewer import run_inference
-            run_inference(args.inference)
+            try:
+                run_inference(args.inference, backend=args.backend)
+            except (ValueError, OSError, yaml.YAMLError) as exc:
+                parser.exit(2, f"推論を起動できません: {exc}\n")
         sys.exit(0)
     args.config = args.config or {}
     args.root = args.root or ROOT/"data"/datetime.now().strftime("quest-gui-%Y%m%d-%H%M%S")
@@ -552,4 +629,5 @@ if __name__ == "__main__":
     if not args.hardware or not args.cameras:
         parser.error("実機収録には--hardwareと--camerasが必要です")
     run(args.config,args.root,args.hardware,args.cameras,args.read_profile,
-        position_first=args.position_first is not False, ik_hz=args.ik_hz or POSITION_FIRST_HZ)
+        position_first=args.position_first is not False, ik_hz=args.ik_hz or POSITION_FIRST_HZ,
+        backend=args.backend)

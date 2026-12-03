@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "topoarm_hardware/floor_guard.hpp"
 #include "topoarm_hardware/robot_model.hpp"
+#include <Eigen/Cholesky>
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -43,6 +44,15 @@ double scalar_attribute(const tinyxml2::XMLElement *element, const char *name, d
         throw std::invalid_argument(std::string("URDF数値が不正です: ") + name);
     return value;
 }
+Eigen::Isometry3d origin_transform(const tinyxml2::XMLElement *origin) {
+    Eigen::Isometry3d frame = Eigen::Isometry3d::Identity();
+    const auto rpy = vector_attribute(origin, "rpy", {0, 0, 0});
+    frame.translation() = vector_attribute(origin, "xyz", Vector3d::Zero());
+    frame.linear() = (AngleAxisd(rpy[2], Vector3d::UnitZ()) *
+                      AngleAxisd(rpy[1], Vector3d::UnitY()) *
+                      AngleAxisd(rpy[0], Vector3d::UnitX())).toRotationMatrix();
+    return frame;
+}
 } // namespace
 FloorGuard::FloorGuard(const std::string &path, double floor_z, double margin,
                        const std::string &fragment)
@@ -59,11 +69,14 @@ FloorGuard::FloorGuard(const std::string &path, double floor_z, double margin,
         names_.push_back(std::string(side) + "gripper_joint");
     }
     std::set<std::string> links, joint_names, independent;
+    std::map<std::string, const tinyxml2::XMLElement *> link_elements;
     std::map<std::string, const tinyxml2::XMLElement *> parents;
     std::map<std::string, std::vector<std::string>> children;
     for (auto *link = root->FirstChildElement("link"); link; link = link->NextSiblingElement("link")) {
-        if (!links.insert(attribute(link, "name")).second)
+        const auto name = attribute(link, "name");
+        if (!links.insert(name).second)
             throw std::invalid_argument("URDFのlink名が重複しています");
+        link_elements.emplace(name, link);
     }
     for (auto *joint = root->FirstChildElement("joint"); joint; joint = joint->NextSiblingElement("joint")) {
         const auto name = attribute(joint, "name"), type = attribute(joint, "type");
@@ -104,11 +117,7 @@ FloorGuard::FloorGuard(const std::string &path, double floor_z, double margin,
         Step step;
         if (parents.count(name)) {
             const auto *joint = parents.at(name);
-            const auto *origin = joint->FirstChildElement("origin");
-            step.origin.translation() = vector_attribute(origin, "xyz", Vector3d::Zero());
-            const auto rpy = vector_attribute(origin, "rpy", {0, 0, 0});
-            step.origin.linear() = (AngleAxisd(rpy[2], Vector3d::UnitZ()) *
-                AngleAxisd(rpy[1], Vector3d::UnitY()) * AngleAxisd(rpy[0], Vector3d::UnitX())).toRotationMatrix();
+            step.origin = origin_transform(joint->FirstChildElement("origin"));
             if (attribute(joint, "type") != "fixed") {
                 step.axis = vector_attribute(joint->FirstChildElement("axis"), "xyz", Vector3d::UnitX());
                 const double norm = step.axis.norm();
@@ -163,7 +172,36 @@ FloorGuard::FloorGuard(const std::string &path, double floor_z, double margin,
                 fixed.setIdentity();
             }
         }
-        tips_[side] = fixed.translation();
+        tips_[side] = fixed;
+        if (chains_[side].size() != 7)
+            throw std::invalid_argument("TCPには腕の7関節が必要です");
+        const auto prefix = tcp.substr(0, 2);
+        const int gripper = indices.at(prefix + "gripper_joint");
+        groups_[side].push_back(gripper);
+        for (size_t finger = 0; finger < pads_[side].size(); ++finger) {
+            const auto name = prefix + (finger == 0 ? "finger_left" : "finger_right");
+            if (!link_elements.count(name))
+                throw std::invalid_argument("URDFに指リンクがありません: " + name);
+            const auto &body = bodies.at(body_indices.at(name));
+            const auto &tip = bodies.at(body_indices.at(tcp));
+            if (body.parent != tip.parent || body.step.joint != gripper || tip.step.joint >= 0)
+                throw std::invalid_argument("TCPと指の関節構成が不正です: " + name);
+            const auto pad_name = name + "_pad";
+            const auto *collision = link_elements.at(name)->FirstChildElement("collision");
+            for (; collision; collision = collision->NextSiblingElement("collision")) {
+                if (collision->Attribute("name", pad_name.c_str()))
+                    break;
+            }
+            const auto *geometry = collision ? collision->FirstChildElement("geometry") : nullptr;
+            const auto *box = geometry ? geometry->FirstChildElement("box") : nullptr;
+            auto &pad = pads_[side][finger];
+            pad.half_size = vector_attribute(box, "size", Vector3d::Zero()) / 2;
+            if ((pad.half_size.array() <= 0).any())
+                throw std::invalid_argument("URDFに指先パッドのboxがありません: " + name);
+            pad.finger = body.step;
+            pad.finger.origin = tip.step.origin.inverse() * body.step.origin;
+            pad.box = origin_transform(collision->FirstChildElement("origin"));
+        }
     }
 }
 void FloorGuard::validate(const std::vector<double> &q) const {
@@ -173,14 +211,25 @@ void FloorGuard::validate(const std::vector<double> &q) const {
         if (!std::isfinite(v))
             throw std::invalid_argument("床補正の角度が非有限です");
 }
-double FloorGuard::distance(const std::vector<double> &q, int side) const {
+Eigen::Isometry3d FloorGuard::tcp(const std::vector<double> &q, int side) const {
     Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
     for (const auto &step : chains_[side]) {
         pose = pose * step.origin;
         pose.rotate(AngleAxisd(q[step.joint] * step.scale + step.offset, step.axis));
     }
-    // メッシュや肘は判定しない。URDFに明示された左右TCP原点の高さだけを使う。
-    const double d = (pose * tips_[side]).z() - floor_;
+    return pose * tips_[side];
+}
+double FloorGuard::distance(const std::vector<double> &q, int side) const {
+    const auto end = tcp(q, side);
+    auto d = std::numeric_limits<double>::infinity();
+    for (const auto &pad : pads_[side]) {
+        const auto &finger = pad.finger;
+        Eigen::Isometry3d pose = end * finger.origin;
+        pose.rotate(AngleAxisd(q[finger.joint] * finger.scale + finger.offset, finger.axis));
+        pose = pose * pad.box;
+        const double extent = pose.linear().row(2).cwiseAbs().dot(pad.half_size);
+        d = std::min(d, pose.translation().z() - extent - floor_);
+    }
     if (!std::isfinite(d))
         throw std::runtime_error("床距離を計算できません");
     return d;
@@ -189,6 +238,47 @@ std::array<double, 2> FloorGuard::clearance(const std::vector<double> &q) const 
     validate(q);
     return {distance(q, 0), distance(q, 1)};
 }
+double FloorGuard::clip_side(const std::vector<double> &current, const std::vector<double> &target,
+                             int side, std::vector<double> &positions, int &evaluations) const {
+    constexpr double step = .25 * 3.14159265358979323846 / 180;
+    auto q = current;
+    double span = 0;
+    for (size_t j : groups_[side])
+        span = std::max(span, std::abs(target[j] - current[j]));
+    double threshold = std::min(distance(current, side), margin_ + .002);
+    ++evaluations;
+    const int count = std::max(1, int(std::ceil(span / step)));
+    if (count > 10000)
+        throw std::invalid_argument("床補正の入力角度が過大です");
+    auto evaluate = [&](double t) {
+        for (size_t j : groups_[side])
+            q[j] = current[j] + t * (target[j] - current[j]);
+        ++evaluations;
+        return distance(q, side);
+    };
+
+    double fraction = 0;
+    for (int k = 1; k <= count; ++k) {
+        const double t = double(k) / count, d = evaluate(t);
+        if (d + 1e-10 < threshold) {
+            double hi = t;
+            for (int n = 0; n < 16; ++n) {
+                const double mid = (fraction + hi) / 2;
+                if (evaluate(mid) + 1e-10 >= threshold)
+                    fraction = mid;
+                else
+                    hi = mid;
+            }
+            break;
+        }
+        fraction = t;
+        // 余裕内から退避中は、途中で再び床に近づく指令を受け付けない。
+        threshold = std::min(margin_ + .002, std::max(threshold, d));
+    }
+    for (size_t j : groups_[side])
+        positions[j] = current[j] + fraction * (target[j] - current[j]);
+    return fraction;
+}
 FloorGuard::Result FloorGuard::clip(const std::vector<double> &current,
                                     const std::vector<double> &target) const {
     validate(current);
@@ -196,47 +286,11 @@ FloorGuard::Result FloorGuard::clip(const std::vector<double> &current,
     Result result;
     result.positions = target;
     result.before = clearance(target);
-    result.evaluations = 2;
-    // 量子化・微小な追従誤差に備え、目標には要求余裕に2mmを加える。
-    const double stop_margin = margin_ + .002;
+    const auto initial = clearance(current);
+    result.evaluations = 4;
     for (int side = 0; side < 2; ++side) {
-        auto q = current;
-        double span = 0;
-        for (size_t j : groups_[side])
-            span = std::max(span, std::abs(target[j] - current[j]));
-        const double initial = distance(current, side);
-        ++result.evaluations;
-        result.recovering[side] = initial < stop_margin;
-        // 余裕内の実測は停止状態を固定せず、床から離れる経路だけ許す。
-        double threshold = std::min(initial, stop_margin), previous = 0;
-        int count = std::max(1, int(std::ceil(span / (.25 * 3.14159265358979323846 / 180))));
-        if (count > 10000)
-            throw std::invalid_argument("床補正の入力角度が過大です");
-        auto evaluate = [&](double t) {
-            for (size_t j : groups_[side])
-                q[j] = current[j] + t * (target[j] - current[j]);
-            ++result.evaluations;
-            return distance(q, side);
-        };
-        for (int k = 1; k <= count; ++k) {
-            double t = double(k) / count, d = evaluate(t);
-            if (d + 1e-10 < threshold) {
-                double lo = previous, hi = t;
-                for (int n = 0; n < 16; ++n) {
-                    double mid = (lo + hi) / 2;
-                    if (evaluate(mid) + 1e-10 >= threshold)
-                        lo = mid;
-                    else
-                        hi = mid;
-                }
-                result.fraction[side] = lo;
-                break;
-            }
-            previous = t;
-            threshold = std::min(stop_margin, std::max(threshold, d));
-        }
-        for (size_t j : groups_[side])
-            result.positions[j] = current[j] + result.fraction[side] * (target[j] - current[j]);
+        result.recovering[side] = initial[side] < margin_ + .002;
+        result.fraction[side] = clip_side(current, target, side, result.positions, result.evaluations);
     }
     result.after = clearance(result.positions);
     result.evaluations += 2;
@@ -250,11 +304,60 @@ FloorGuard::Result FloorGuard::track(const std::vector<double> &measured,
     validate(previous_goal);
     validate(target);
     auto result = clip(previous_goal, target);
+    for (int side = 0; side < 2; ++side) {
+        if (result.fraction[side] >= 1.)
+            continue;
+        const auto origin = tcp(previous_goal, side);
+        const Eigen::Vector3d goal = tcp(target, side).translation();
+        Eigen::Vector3d translation = goal - origin.translation();
+        translation.z() = std::max(0., translation.z());
+        if (translation.norm() < .0001)
+            continue;
+
+        // 手首を回してパッドが床に入る場合は、姿勢を保つようにして横・上への移動を試す。
+        // TCPは移動方向の評価だけに使い、床との距離は常にパッドの箱で判定する。
+        constexpr double epsilon = 1e-6;
+        Eigen::Matrix<double, 6, 7> jacobian;
+        auto alternative = previous_goal;
+        for (size_t i = 0; i < chains_[side].size(); ++i) {
+            const auto joint = chains_[side][i].joint;
+            alternative[joint] += epsilon;
+            const auto shifted = tcp(alternative, side);
+            jacobian.col(i).head<3>() = (shifted.translation() - origin.translation()) / epsilon;
+            const AngleAxisd turn(shifted.linear() * origin.linear().transpose());
+            jacobian.col(i).tail<3>() = (.12 / epsilon * turn.angle()) * turn.axis();
+            alternative[joint] = previous_goal[joint];
+        }
+        const Eigen::Matrix<double, 7, 7> normal =
+            jacobian.transpose() * jacobian + .0025 * Eigen::Matrix<double, 7, 7>::Identity();
+        const Eigen::Matrix<double, 7, 1> step =
+            normal.ldlt().solve(jacobian.topRows<3>().transpose() * translation);
+        for (size_t i = 0; i < chains_[side].size(); ++i) {
+            const auto joint = chains_[side][i].joint;
+            alternative[joint] += std::clamp(step[i], std::min(0., target[joint] - previous_goal[joint]),
+                                                      std::max(0., target[joint] - previous_goal[joint]));
+        }
+
+        // 可動域と一周期の変位を広げず、実測と前回指令の両方から通れる経路だけ採用する。
+        auto candidate = result.positions;
+        const auto fraction = clip_side(previous_goal, alternative, side, candidate, result.evaluations);
+        if (fraction > 1e-7 &&
+            (goal - tcp(candidate, side).translation()).norm() + .00005 <
+                (goal - tcp(result.positions, side).translation()).norm() &&
+            clip_side(measured, candidate, side, alternative, result.evaluations) >= 1 - 1e-7) {
+            for (size_t joint : groups_[side])
+                result.positions[joint] = candidate[joint];
+            // fractionは元の指令に対する補正の有無を示す。保持判定は実際の経路で行う。
+        }
+    }
     auto reachable = clip(measured, result.positions);
     result.evaluations += reachable.evaluations;
     for (int side = 0; side < 2; ++side) {
         result.recovering[side] = reachable.recovering[side];
-        if (result.fraction[side] < 1e-7 || reachable.fraction[side] < 1 - 1e-7) {
+        const bool moved = std::any_of(groups_[side].begin(), groups_[side].end(), [&](size_t j) {
+            return std::abs(result.positions[j] - previous_goal[j]) > 1e-9;
+        });
+        if ((!moved && result.fraction[side] < 1e-7) || reachable.fraction[side] < 1 - 1e-7) {
             result.holding[side] = true;
             result.fraction[side] = 0;
             for (size_t j : groups_[side])

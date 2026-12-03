@@ -13,8 +13,10 @@ modules: [pan_tilt]
 
 SDKとROS 2は起動時に差分を読み込みます。SDKのPython APIからは `load_config(path).options.robot_urdf()` で組み立てたXMLを取得できます。
 
-MuJoCoとPyYAMLが入った環境で、機体YAMLを指定します。Macでは `mjpython`、Linuxでは `python` を使います。`--config` を省略すると標準16軸で開きます。
+リポジトリ直下から `uv` でMuJoCoビューアを起動します。MuJoCoとPyYAMLは `uv` が用意します。MacとLinuxでコマンドは共通です。
 
 ```sh
-mjpython models/300mm/mujoco/load_model.py --config config/hardware/follower.yaml
+uv run models/300mm/mujoco/load_model.py
 ```
+
+パンチルト付きの18軸モデルを開く場合は、`--config` に `modules: [pan_tilt]` を指定した機体YAMLを渡します。
